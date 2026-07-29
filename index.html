@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Realistic Tank Battle - Web Game</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            /* Latar belakang tanah/rumput medan perang realistis */
+            background: url('https://images.unsplash.com/photo-1589311357905-180b18f029bc?q=80&w=1920&auto=format&fit=crop') center/cover no-repeat;
+            color: #fff;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            overflow: hidden;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+        }
+
+        #ui-panel {
+            position: absolute;
+            top: 20px;
+            background: rgba(15, 20, 15, 0.85);
+            border: 2px solid #5a5;
+            padding: 15px 30px;
+            border-radius: 10px;
+            text-align: center;
+            z-index: 10;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.8);
+        }
+
+        .stats {
+            display: flex;
+            justify-content: space-between;
+            gap: 20px;
+            font-size: 20px;
+            font-weight: bold;
+            margin-bottom: 15px;
+            text-transform: uppercase;
+        }
+
+        .stats span { color: #facc15; }
+
+        .btn-group button {
+            background: #2f855a;
+            color: white;
+            border: 2px solid #48bb78;
+            padding: 8px 16px;
+            margin: 0 5px;
+            cursor: pointer;
+            border-radius: 5px;
+            font-weight: bold;
+            transition: 0.2s;
+        }
+
+        .btn-group button:hover {
+            background: #48bb78;
+            box-shadow: 0 0 10px #48bb78;
+        }
+
+        .controls {
+            margin-top: 10px;
+            font-size: 12px;
+            color: #aaa;
+        }
+
+        #gameCanvas {
+            background: rgba(0, 0, 0, 0.3); /* Membuat latar belakang sedikit gelap agar tank menonjol */
+            border-radius: 8px;
+            box-shadow: inset 0 0 50px rgba(0,0,0,0.8), 0 15px 35px rgba(0,0,0,0.9);
+            border: 3px solid #333;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="ui-panel">
+        <div class="stats">
+            <div>P1 (Hijau): <span id="score1">0</span></div>
+            <div>WAKTU: <span id="timeDisplay" style="color: #ff4444;">60</span> | LEVEL: <span id="levelDisplay">1</span></div>
+            <div>P2/CPU (Merah): <span id="score2">0</span></div>
+        </div>
+        <div class="btn-group">
+            <button onclick="startGame('cpu')">Lawan Komputer (CPU)</button>
+            <button onclick="startGame('p2')">Main Berdua (P1 vs P2)</button>
+        </div>
+        <div class="controls">
+            <b>P1:</b> W,A,S,D (Gerak) + SPASI (Tembak) &nbsp;|&nbsp; <b>P2:</b> PANAH (Gerak) + ENTER (Tembak)
+        </div>
+    </div>
+
+    <canvas id="gameCanvas" width="900" height="600"></canvas>
+
+    <script>
+        const canvas = document.getElementById("gameCanvas");
+        const ctx = canvas.getContext("2d");
+
+        // Sintesis Audio untuk Tembakan dan Ledakan
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        function playSound(type) {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+            
+            if (type === 'shoot') {
+                osc.type = 'square';
+                osc.frequency.setValueAtTime(150, audioCtx.currentTime);
+                osc.frequency.exponentialRampToValueAtTime(40, audioCtx.currentTime + 0.2);
+                gain.gain.setValueAtTime(0.2, audioCtx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.2);
+                osc.start(); osc.stop(audioCtx.currentTime + 0.2);
+            } else if (type === 'explode') {
+                osc.type = 'sawtooth';
+                osc.frequency.setValueAtTime(100, audioCtx.currentTime);
+                osc.frequency.exponentialRampToValueAtTime(10, audioCtx.currentTime + 0.5);
+                gain.gain.setValueAtTime(0.5, audioCtx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.5);
+                osc.start(); osc.stop(audioCtx.currentTime + 0.5);
+            }
+        }
+
+        let isRunning = false;
+        let animationId;
+        let gameMode = 'cpu';
+        let level = 1;
+        let time = 60;
+        let timerInterval;
+
+        const keys = {};
+        window.addEventListener('keydown', e => keys[e.code] = true);
+        window.addEventListener('keyup', e => keys[e.code] = false);
+
+        let tanks = [];
+        let bullets = [];
+        let particles = [];
+
+        class Tank {
+            constructor(x, y, color, controls, id) {
+                this.id = id;
+                this.x = x; this.y = y;
+                this.width = 40; this.height = 40;
+                this.color = color;
+                this.speed = 3;
+                this.angle = 0; // 0=Atas, 90=Kanan, 180=Bawah, 270=Kiri
+                this.controls = controls;
+                this.cooldown = 0;
+                this.score = 0;
+                this.isAlive = true;
+            }
+
+            draw() {
+                if (!this.isAlive) return;
+                ctx.save();
+                ctx.translate(this.x, this.y);
+                ctx.rotate(this.angle * Math.PI / 180);
+
+                // Bayangan untuk efek 3D realistis
+                ctx.shadowColor = 'rgba(0,0,0,0.6)';
+                ctx.shadowBlur = 10;
+                ctx.shadowOffsetX = 5;
+                ctx.shadowOffsetY = 5;
+
+                // Badan Tank
+                ctx.fillStyle = this.color;
+                ctx.fillRect(-this.width/2, -this.height/2, this.width, this.height);
+                
+                // Roda Rantai Tank (Treads)
+                ctx.fillStyle = '#222';
+                ctx.fillRect(-this.width/2 - 5, -this.height/2 - 2, 10, this.height + 4); // Kiri
+                ctx.fillRect(this.width/2 - 5, -this.height/2 - 2, 10, this.height + 4);  // Kanan
+
+                // Meriam Tank
+                ctx.fillStyle = '#555';
+                ctx.fillRect(-4, -this.height/2 - 20, 8, 25);
+                
+                // Kubah Tank (Turret)
+                ctx.beginPath();
+                ctx.arc(0, 0, 12, 0, Math.PI * 2);
+                ctx.fillStyle = '#333';
+                ctx.fill();
+
+                ctx.restore();
+            }
+
+            update(enemyTank) {
+                if (!this.isAlive) return;
+
+                let isMoving = false;
+
+                // Kontrol Pemain
+                if (this.controls) {
+                    if (keys[this.controls.up]) { this.y -= this.speed; this.angle = 0; isMoving = true; }
+                    else if (keys[this.controls.down]) { this.y += this.speed; this.angle = 180; isMoving = true; }
+                    else if (keys[this.controls.left]) { this.x -= this.speed; this.angle = 270; isMoving = true; }
+                    else if (keys[this.controls.right]) { this.x += this.speed; this.angle = 90; isMoving = true; }
+                    
+                    if (keys[this.controls.shoot] && this.cooldown <= 0) this.shoot();
+                } 
+                // AI Komputer
+                else if (enemyTank && enemyTank.isAlive) {
+                    let dx = enemyTank.x - this.x;
+                    let dy = enemyTank.y - this.y;
+                    
+                    let moveSpeed = 1.5 + (level * 0.3); // CPU Makin cepat saat level naik
+                    
+                    if (Math.abs(dx) > Math.abs(dy)) {
+                        if (dx > 20) { this.x += moveSpeed; this.angle = 90; }
+                        else if (dx < -20) { this.x -= moveSpeed; this.angle = 270; }
+                    } else {
+                        if (dy > 20) { this.y += moveSpeed; this.angle = 180; }
+                        else if (dy < -20) { this.y -= moveSpeed; this.angle = 0; }
+                    }
+
+                    // Logika Tembak AI (Align X atau Y)
+                    if (this.cooldown <= 0) {
+                        let isAlignedX = Math.abs(this.x - enemyTank.x) < 30 && ((this.angle===0 && enemyTank.y < this.y) || (this.angle===180 && enemyTank.y > this.y));
+                        let isAlignedY = Math.abs(this.y - enemyTank.y) < 30 && ((this.angle===270 && enemyTank.x < this.x) || (this.angle===90 && enemyTank.x > this.x));
+                        
+                        // Kemungkinan AI menembak meningkat seiring level
+                        if ((isAlignedX || isAlignedY) && Math.random() < (0.05 * level)) {
+                            this.shoot();
+                        }
+                    }
+                }
+
+                // Batas Arena
+                this.x = Math.max(25, Math.min(canvas.width - 25, this.x));
+                this.y = Math.max(25, Math.min(canvas.height - 25, this.y));
+
+                if (this.cooldown > 0) this.cooldown--;
+            }
+
+            shoot() {
+                playSound('shoot');
+                let bx = this.x, by = this.y;
+                let vx = 0, vy = 0;
+                
+                if(this.angle === 0) { by -= 30; vy = -10; }
+                if(this.angle === 180) { by += 30; vy = 10; }
+                if(this.angle === 270) { bx -= 30; vx = -10; }
+                if(this.angle === 90) { bx += 30; vx = 10; }
+
+                bullets.push({ x: bx, y: by, vx: vx, vy: vy, ownerId: this.id });
+                this.cooldown = 30; // Jeda tembak
+            }
+        }
+
+        function spawnExplosion(x, y) {
+            playSound('explode');
+            for(let i=0; i<30; i++) {
+                particles.push({
+                    x: x, y: y,
+                    vx: (Math.random() - 0.5) * 10,
+                    vy: (Math.random() - 0.5) * 10,
+                    life: Math.random() * 30 + 10,
+                    color: Math.random() > 0.5 ? '#ff4400' : '#ffcc00'
+                });
+            }
+        }
+
+        function respawnTank(tank) {
+            setTimeout(() => {
+                tank.x = tank.id === 1 ? 100 : canvas.width - 100;
+                tank.y = canvas.height / 2;
+                tank.isAlive = true;
+            }, 1500); // Waktu respawn 1.5 detik
+        }
+
+        function startGame(mode) {
+            gameMode = mode;
+            level = 1; time = 60;
+            bullets = []; particles = [];
+            
+            let p1Controls = { up: 'KeyW', down: 'KeyS', left: 'KeyA', right: 'KeyD', shoot: 'Space' };
+            let p2Controls = mode === 'p2' ? { up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', shoot: 'Enter' } : null;
+
+            let tank1 = new Tank(100, canvas.height/2, '#4ade80', p1Controls, 1);
+            let tank2 = new Tank(canvas.width-100, canvas.height/2, '#f87171', p2Controls, 2);
+            tank2.angle = 270; // Hadap kiri awal
+            
+            tanks = [tank1, tank2];
+            
+            document.getElementById("score1").innerText = 0;
+            document.getElementById("score2").innerText = 0;
+            document.getElementById("levelDisplay").innerText = level;
+            document.getElementById("timeDisplay").innerText = time;
+
+            if (timerInterval) clearInterval(timerInterval);
+            timerInterval = setInterval(() => {
+                time--;
+                document.getElementById("timeDisplay").innerText = time;
+                if (time <= 0) {
+                    level++; time = 60;
+                    document.getElementById("levelDisplay").innerText = level;
+                }
+            }, 1000);
+
+            isRunning = true;
+            if (!animationId) gameLoop();
+        }
+
+        function update() {
+            // Update Tanks
+            tanks[0].update(tanks[1]);
+            tanks[1].update(tanks[0]);
+
+            // Update Bullets
+            for (let i = bullets.length - 1; i >= 0; i--) {
+                let b = bullets[i];
+                b.x += b.vx; b.y += b.vy;
+
+                // Hapus peluru jika keluar layar
+                if (b.x < 0 || b.x > canvas.width || b.y < 0 || b.y > canvas.height) {
+                    bullets.splice(i, 1); continue;
+                }
+
+                // Deteksi Tabrakan
+                for (let t = 0; t < tanks.length; t++) {
+                    let tank = tanks[t];
+                    if (tank.isAlive && b.ownerId !== tank.id) {
+                        let dist = Math.hypot(b.x - tank.x, b.y - tank.y);
+                        if (dist < 25) { // Hitbox jarak tabrakan
+                            spawnExplosion(tank.x, tank.y);
+                            tank.isAlive = false;
+                            
+                            // Tambah Skor ke Penembak
+                            let shooter = tanks.find(x => x.id === b.ownerId);
+                            shooter.score++;
+                            document.getElementById(`score${shooter.id}`).innerText = shooter.score;
+
+                            bullets.splice(i, 1);
+                            respawnTank(tank);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Update Partikel
+            for (let i = particles.length - 1; i >= 0; i--) {
+                let p = particles[i];
+                p.x += p.vx; p.y += p.vy; p.life--;
+                if (p.life <= 0) particles.splice(i, 1);
+            }
+        }
+
+        function draw() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            // Gambar Peluru (Efek Bayangan)
+            bullets.forEach(b => {
+                ctx.shadowColor = 'rgba(0,0,0,0.8)';
+                ctx.shadowBlur = 5;
+                ctx.fillStyle = '#ff0';
+                ctx.beginPath();
+                ctx.arc(b.x, b.y, 4, 0, Math.PI*2);
+                ctx.fill();
+                ctx.shadowBlur = 0; // Reset
+            });
+
+            // Gambar Tank
+            tanks.forEach(tank => tank.draw());
+
+            // Gambar Partikel Api Ledakan
+            particles.forEach(p => {
+                ctx.fillStyle = p.color;
+                ctx.globalAlpha = p.life / 40;
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, Math.random() * 4 + 2, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.globalAlpha = 1;
+            });
+        }
+
+        function gameLoop() {
+            if (isRunning) {
+                update();
+                draw();
+            }
+            animationId = requestAnimationFrame(gameLoop);
+        }
+    </script>
+</body>
+</html>
